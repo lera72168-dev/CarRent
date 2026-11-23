@@ -239,6 +239,53 @@ EXECUTE find_cars_by_class USING @target_class;
 DEALLOCATE PREPARE find_cars_by_class;
 
 
+use car_rental_db;
+
+create table stats_log (
+    id int auto_increment primary key,
+    calc_date date,
+    avg_sum decimal(10,2),
+    total_sum decimal(10,2),
+    max_sum decimal(10,2),
+    min_sum decimal(10,2)
+);
+
+DELIMITER //
+create procedure save_stats()
+begin
+    insert into stats_log (calc_date, avg_sum, total_sum, max_sum, min_sum)
+    select curdate(), avg(amount), sum(amount), max(amount), min(amount) from Payments;
+end //
+
+create procedure update_phone(in id_cl int, in new_ph varchar(20))
+begin
+    update Clients set phone = new_ph where client_id = id_cl;
+end //
+
+create function count_cars(cl_id int) returns int deterministic
+begin
+    declare cnt int;
+    select count(*) into cnt from Cars where class_id = cl_id;
+    return cnt;
+end //
+
+create function get_rate(cl_id int) returns decimal(10,2) deterministic
+begin
+    declare r decimal(10,2);
+    select base_rate into r from CarClasses where class_id = cl_id;
+    return r;
+end //
+DELIMITER ;
+
+call save_stats();
+select * from stats_log;
+
+call update_phone(1, '+7 (912) 485-73-91');
+
+select count_cars(1);
+select get_rate(2);
+
+
 
 
 
