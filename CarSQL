@@ -239,53 +239,138 @@ EXECUTE find_cars_by_class USING @target_class;
 DEALLOCATE PREPARE find_cars_by_class;
 
 
+
+
 use car_rental_db;
 
-create table stats_log (
+create table stat_table (
     id int auto_increment primary key,
-    calc_date date,
-    avg_sum decimal(10,2),
-    total_sum decimal(10,2),
-    max_sum decimal(10,2),
-    min_sum decimal(10,2)
+    data_rascheta date,
+    sred decimal(10,2),
+    summa decimal(10,2),
+    maks decimal(10,2),
+    minim decimal(10,2)
 );
 
-DELIMITER //
-create procedure save_stats()
-begin
-    insert into stats_log (calc_date, avg_sum, total_sum, max_sum, min_sum)
+alter table CarClasses add column kolvo int default 0;
+update CarClasses set kolvo = 3 where class_id = 1;
+update CarClasses set kolvo = 1 where class_id = 2;
+update CarClasses set kolvo = 2 where class_id = 3;
+
+create table Clients_copy (
+    client_id int,
+    full_name varchar(100),
+    phone varchar(20)
+);
+
+create table log_pay (
+    id int auto_increment primary key,
+    msg varchar(50),
+    summa decimal(10,2)
+);
+
+delimiter |
+
+create procedure primer_stat()
+BEGIN
+    insert into stat_table (data_rascheta, sred, summa, maks, minim)
     select curdate(), avg(amount), sum(amount), max(amount), min(amount) from Payments;
-end //
+END |
 
-create procedure update_phone(in id_cl int, in new_ph varchar(20))
-begin
-    update Clients set phone = new_ph where client_id = id_cl;
-end //
+create procedure primer_tel(in id_c int, in tel varchar(20))
+BEGIN
+    update Clients set phone = tel where client_id = id_c;
+END |
 
-create function count_cars(cl_id int) returns int deterministic
-begin
-    declare cnt int;
-    select count(*) into cnt from Cars where class_id = cl_id;
-    return cnt;
-end //
+create function func_cars(c_id int) returns int deterministic
+BEGIN
+    declare x int;
+    select count(*) into x from Cars where class_id = c_id;
+    return x;
+END |
 
-create function get_rate(cl_id int) returns decimal(10,2) deterministic
-begin
-    declare r decimal(10,2);
-    select base_rate into r from CarClasses where class_id = cl_id;
-    return r;
-end //
-DELIMITER ;
+create function func_tarif(c_id int) returns decimal(10,2) deterministic
+BEGIN
+    declare t decimal(10,2);
+    select base_rate into t from CarClasses where class_id = c_id;
+    return t;
+END |
 
-call save_stats();
-select * from stats_log;
+create trigger trig_add after insert on Cars
+for each row
+BEGIN
+    update CarClasses set kolvo = kolvo + 1 where class_id = NEW.class_id;
+END |
 
-call update_phone(1, '+7 (912) 485-73-91');
+create trigger trig_del after delete on Cars
+for each row
+BEGIN
+    update CarClasses set kolvo = kolvo - 1 where class_id = OLD.class_id;
+END |
 
-select count_cars(1);
-select get_rate(2);
+create trigger trig_pay before delete on Payments
+for each row
+BEGIN
+    insert into log_pay (msg, summa) values ('udalenie', OLD.amount);
+END |
 
+create procedure primer_cur1()
+BEGIN
+    declare f int default 0;
+    declare v_id int;
+    declare v_fio varchar(100);
+    declare v_ph varchar(20);
 
+    declare c1 cursor for select client_id, full_name, phone from Clients;
+    declare continue handler for not found set f = 1;
+
+    open c1;
+    fetch c1 into v_id, v_fio, v_ph;
+    while f = 0 do
+        insert into Clients_copy values (v_id, v_fio, v_ph);
+        fetch c1 into v_id, v_fio, v_ph;
+    end while;
+    close c1;
+END |
+
+create procedure primer_cur2()
+BEGIN
+    declare f int default 0;
+    declare p decimal(10,2);
+    declare c2 cursor for select amount from Payments;
+    declare continue handler for not found set f = 1;
+
+    set @sum = 0;
+    open c2;
+    fetch c2 into p;
+    while f = 0 do
+        set @sum = @sum + p;
+        fetch c2 into p;
+    end while;
+    close c2;
+    select @sum;
+END |
+
+delimiter ;
+
+call primer_stat();
+select * from stat_table;
+
+call primer_tel(1, '+7 (912) 485-73-91');
+
+select func_cars(1);
+select func_tarif(2);
+
+insert into Cars (brand, license_plate, class_id) values ('Lada Vesta', 'А512КМ159', 1);
+select * from CarClasses where class_id = 1;
+
+delete from Cars where license_plate = 'А512КМ159';
+select * from CarClasses where class_id = 1;
+
+call primer_cur1();
+select * from Clients_copy;
+
+call primer_cur2();
 
 
 
