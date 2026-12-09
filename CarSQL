@@ -243,6 +243,8 @@ DEALLOCATE PREPARE find_cars_by_class;
 
 use car_rental_db;
 
+-- вспомогательные таблицы для записи результатов и логов
+drop table if exists stat_table;
 create table stat_table (
     id int auto_increment primary key,
     data_rascheta date,
@@ -257,31 +259,36 @@ update CarClasses set kolvo = 3 where class_id = 1;
 update CarClasses set kolvo = 1 where class_id = 2;
 update CarClasses set kolvo = 2 where class_id = 3;
 
+drop table if exists Clients_copy;
 create table Clients_copy (
     client_id int,
     full_name varchar(100),
     phone varchar(20)
 );
 
+drop table if exists log_pay;
 create table log_pay (
     id int auto_increment primary key,
-    msg varchar(50),
+    deistvie varchar(50),
     summa decimal(10,2)
 );
 
+-- меняю разделитель чтобы код внутри процедур не обрывался на точке с запятой
 delimiter |
 
+-- процедура записи статистики платежей с текущей датой
 create procedure primer_stat()
 BEGIN
     insert into stat_table (data_rascheta, sred, summa, maks, minim)
     select curdate(), avg(amount), sum(amount), max(amount), min(amount) from Payments;
 END |
 
-create procedure primer_tel(in id_c int, in tel varchar(20))
+create procedure primer_tel(in id_c int, in new_tel varchar(20))
 BEGIN
-    update Clients set phone = tel where client_id = id_c;
+    update Clients set phone = new_tel where client_id = id_c;
 END |
 
+-- функция подсчета машин в классе через локальную переменную x
 create function func_cars(c_id int) returns int deterministic
 BEGIN
     declare x int;
@@ -296,6 +303,7 @@ BEGIN
     return t;
 END |
 
+-- триггеры пересчета машин при добавлении и удалении (NEW и OLD)
 create trigger trig_add after insert on Cars
 for each row
 BEGIN
@@ -311,9 +319,10 @@ END |
 create trigger trig_pay before delete on Payments
 for each row
 BEGIN
-    insert into log_pay (msg, summa) values ('udalenie', OLD.amount);
+    insert into log_pay (deistvie, summa) values ('udalenie', OLD.amount);
 END |
 
+-- курсор построчного копирования клиентов в резервную таблицу
 create procedure primer_cur1()
 BEGIN
     declare f int default 0;
@@ -337,6 +346,7 @@ create procedure primer_cur2()
 BEGIN
     declare f int default 0;
     declare p decimal(10,2);
+
     declare c2 cursor for select amount from Payments;
     declare continue handler for not found set f = 1;
 
@@ -348,7 +358,7 @@ BEGIN
         fetch c2 into p;
     end while;
     close c2;
-    select @sum;
+    select @sum as itog_summa;
 END |
 
 delimiter ;
@@ -372,5 +382,124 @@ select * from Clients_copy;
 
 call primer_cur2();
 
+call primer_cur2();
 
 
+
+
+use car_rental_db;
+
+drop table if exists raw_rentals;
+create table raw_rentals (
+    rec_id int,
+    client_name varchar(100),
+    car_class varchar(50),
+    rent_date varchar(20),
+    cost_text varchar(50)
+);
+
+-- загрузка данных из csv, пустые строки превращаю в null
+load data infile 'C:\\ProgramData\\MySQL\\MySQL Server 8.0\\Uploads\\rentals_raw.csv'
+into table raw_rentals
+fields terminated by ';'
+lines terminated by '\r\n'
+ignore 1 rows
+(rec_id, client_name, car_class, @d, @c)
+set
+    rent_date = nullif(@d, ''),
+    cost_text = nullif(@c, '');
+
+select * from raw_rentals;
+
+-- поиск пропусков через isnull и coalesce
+select rec_id, client_name,
+    isnull(rent_date) as propusk_daty,
+    coalesce(cost_text, 'Цена не указана') as proverka_ceny
+from raw_rentals
+where rent_date is null or cost_text is null;
+
+-- поиск дубликатов
+select rec_id, client_name, count(*) as povtor
+from raw_rentals
+group by rec_id, client_name
+having count(*) > 1;
+
+-- удаление дублей через distinct и заполнение пустых ячеек
+drop table if exists clean_rentals;
+create table clean_rentals as
+select distinct rec_id, client_name, car_class, rent_date, cost_text
+from raw_rentals;
+
+update clean_rentals set rent_date = '07.11.2024' where rent_date is null;
+update clean_rentals set cost_text = '11 000 руб.' where cost_text is null;
+
+-- приведение названий класса эконом к одному виду
+update clean_rentals
+set car_class = 'Эконом'
+where car_class like '%эконом%' or car_class like '%Эконом%';
+
+-- перевод текста в дату и число (str_to_date, replace, convert)
+alter table clean_rentals add column clean_date date;
+alter table clean_rentals add column clean_cost decimal(10,2);
+
+update clean_rentals
+set
+    clean_date = str_to_date(rent_date, '%d.%m.%Y'),
+    clean_cost = convert(replace(replace(cost_text, ' руб.', ''), ' ', ''), decimal(10,2));
+
+select rec_id, car_class, clean_date, clean_cost from clean_rentals;
+
+-- проверка на выбросы и удаление аномальной цены
+select * from clean_rentals
+where clean_cost > (select avg(clean_cost) + 2 * stddev(clean_cost) from clean_rentals);
+
+delete from clean_rentals where clean_cost > 100000;
+
+-- расчет среднего, ст. отклонения, минимума и максимума
+select
+    round(avg(clean_cost), 2) as srednee,
+    round(stddev(clean_cost), 2) as st_otklonenie,
+    min(clean_cost) as minimum,
+    max(clean_cost) as maksimum
+from clean_rentals;
+
+-- поиск моды
+select clean_cost as moda, count(*) as skolko_raz
+from clean_rentals
+group by clean_cost
+order by skolko_raz desc
+limit 1;
+
+-- расчет квартилей (25%, медиана 50%, 75%)
+select kvartil, max(clean_cost) as znachenie
+from (
+    select clean_cost, ntile(4) over (order by clean_cost) as kvartil
+    from clean_rentals
+) as t
+where kvartil in (1, 2, 3)
+group by kvartil;
+
+-- ранжирование заказов по убыванию цены
+select
+    rec_id, client_name, car_class, clean_cost,
+    dense_rank() over (order by clean_cost desc) as rang
+from clean_rentals;
+
+-- разбивка заказов на 3 ценовые группы
+select
+    rec_id, client_name, clean_cost,
+    ntile(3) over (order by clean_cost) as gruppa
+from clean_rentals;
+
+-- сравнение текущей цены с предыдущей по дате через lag
+select
+    clean_date, client_name, clean_cost,
+    lag(clean_cost, 1, 0) over (order by clean_date) as pred_cena,
+    clean_cost - lag(clean_cost, 1, 0) over (order by clean_date) as raznica
+from clean_rentals;
+
+-- скользящее среднее по 3 соседним строкам (предыдущая, текущая, следующая)
+select
+    clean_date, client_name, clean_cost,
+    round(avg(clean_cost) over (order by clean_date rows between 1 preceding and 1 following), 2) as skolzyashee_srednee
+from clean_rentals;
