@@ -243,8 +243,10 @@ DEALLOCATE PREPARE find_cars_by_class;
 
 use car_rental_db;
 
--- вспомогательные таблицы для записи результатов и логов
+-- удаляю старую таблицу статистики если она уже есть, чтобы не было ошибки при повторном запуске
 drop table if exists stat_table;
+
+-- создаю таблицу для записи сводки по платежам (id сам увеличивается на 1)
 create table stat_table (
     id int auto_increment primary key,
     data_rascheta date,
@@ -254,11 +256,15 @@ create table stat_table (
     minim decimal(10,2)
 );
 
+-- добавляю в таблицу классов машин колонку для подсчета количества авто
 alter table CarClasses add column kolvo int default 0;
+
+-- записываю начальное количество машин по классам для дальнейшей работы триггеров
 update CarClasses set kolvo = 3 where class_id = 1;
 update CarClasses set kolvo = 1 where class_id = 2;
 update CarClasses set kolvo = 2 where class_id = 3;
 
+-- создаю пустую копию таблицы клиентов, куда первый курсор скопирует строки
 drop table if exists Clients_copy;
 create table Clients_copy (
     client_id int,
@@ -266,6 +272,7 @@ create table Clients_copy (
     phone varchar(20)
 );
 
+-- создаю журнал для записи информации об удаленных платежах
 drop table if exists log_pay;
 create table log_pay (
     id int auto_increment primary key,
@@ -273,75 +280,98 @@ create table log_pay (
     summa decimal(10,2)
 );
 
--- меняю разделитель чтобы код внутри процедур не обрывался на точке с запятой
+-- меняю знак конца команды на вертикальную черту, чтобы mysql не обрывал создание процедур на точке с запятой
 delimiter |
 
--- процедура записи статистики платежей с текущей датой
+-- первая процедура: считает среднее, сумму, максимум и минимум по платежам и вставляет их с сегодняшней датой
 create procedure primer_stat()
 BEGIN
     insert into stat_table (data_rascheta, sred, summa, maks, minim)
     select curdate(), avg(amount), sum(amount), max(amount), min(amount) from Payments;
 END |
 
+-- вторая процедура: принимает номер клиента и новый телефон (in - входящие параметры) и обновляет запись в таблице
 create procedure primer_tel(in id_c int, in new_tel varchar(20))
 BEGIN
     update Clients set phone = new_tel where client_id = id_c;
 END |
 
--- функция подсчета машин в классе через локальную переменную x
+-- первая функция: принимает номер класса и возвращает количество машин (обязательно возвращает int)
 create function func_cars(c_id int) returns int deterministic
 BEGIN
+    -- объявляю локальную переменную x для хранения результата подсчета
     declare x int;
+    -- считаю машины нужного класса и кладу ответ в переменную x через слово into
     select count(*) into x from Cars where class_id = c_id;
+    -- возвращаю найденное число наружу
     return x;
 END |
 
+-- вторая функция: принимает номер класса и возвращает базовую ставку аренды
 create function func_tarif(c_id int) returns decimal(10,2) deterministic
 BEGIN
+    -- объявляю локальную переменную t для ставки
     declare t decimal(10,2);
+    -- нахожу ставку в таблице классов и записываю в переменную t
     select base_rate into t from CarClasses where class_id = c_id;
+    -- возвращаю ставку
     return t;
 END |
 
--- триггеры пересчета машин при добавлении и удалении (NEW и OLD)
+-- первый триггер: срабатывает сам сразу после вставки новой машины в таблицу Cars
 create trigger trig_add after insert on Cars
 for each row
 BEGIN
+    -- беру класс новой добавленной машины через слово NEW и прибавляю 1 к счетчику
     update CarClasses set kolvo = kolvo + 1 where class_id = NEW.class_id;
 END |
 
+-- второй триггер: срабатывает сам сразу после удаления машины из таблицы Cars
 create trigger trig_del after delete on Cars
 for each row
 BEGIN
+    -- беру класс удаленной машины через слово OLD и отнимаю 1 от счетчика
     update CarClasses set kolvo = kolvo - 1 where class_id = OLD.class_id;
 END |
 
+-- третий триггер: срабатывает до удаления платежа и сохраняет его сумму в архив
 create trigger trig_pay before delete on Payments
 for each row
 BEGIN
     insert into log_pay (deistvie, summa) values ('udalenie', OLD.amount);
 END |
 
--- курсор построчного копирования клиентов в резервную таблицу
+-- первый курсор: построчно обходит таблицу клиентов и копирует записи в резервную таблицу
 create procedure primer_cur1()
 BEGIN
+    -- создаю переменную-флажок конца таблицы (пока 0 - строки еще есть)
     declare f int default 0;
+    -- объявляю локальные переменные для полей одной строки
     declare v_id int;
     declare v_fio varchar(100);
     declare v_ph varchar(20);
 
+    -- привязываю курсор c1 к запросу выборки клиентов
     declare c1 cursor for select client_id, full_name, phone from Clients;
+    -- настраиваю обработчик: когда строки закончатся (not found), флажок f станет равен 1
     declare continue handler for not found set f = 1;
 
+    -- открываю курсор перед началом чтения
     open c1;
+    -- считываю самую первую строку в переменные
     fetch c1 into v_id, v_fio, v_ph;
+    -- запускаю цикл, который работает пока не достигнут конец таблицы
     while f = 0 do
+        -- записываю считанную строку в резервную таблицу
         insert into Clients_copy values (v_id, v_fio, v_ph);
+        -- считываю следующую строку
         fetch c1 into v_id, v_fio, v_ph;
     end while;
+    -- закрываю курсор после окончания цикла
     close c1;
 END |
 
+-- второй курсор: построчно суммирует все платежи в пользовательскую переменную
 create procedure primer_cur2()
 BEGIN
     declare f int default 0;
@@ -350,37 +380,45 @@ BEGIN
     declare c2 cursor for select amount from Payments;
     declare continue handler for not found set f = 1;
 
+    -- задаю пользовательскую переменную сеанса со знаком @ для накопления суммы
     set @sum = 0;
     open c2;
     fetch c2 into p;
     while f = 0 do
+        -- прибавляю сумму текущего платежа к общей сумме
         set @sum = @sum + p;
         fetch c2 into p;
     end while;
     close c2;
+    -- вывожу итоговую накопленную сумму на экран
     select @sum as itog_summa;
 END |
 
+-- возвращаю стандартный разделитель команд обратно на точку с запятой
 delimiter ;
 
+-- проверка первой процедуры и просмотр добавленной строки статистики
 call primer_stat();
 select * from stat_table;
 
+-- проверка второй процедуры (смена телефона у клиента с id = 1)
 call primer_tel(1, '+7 (912) 485-73-91');
 
+-- проверка обеих функций через обычный select
 select func_cars(1);
 select func_tarif(2);
 
+-- проверка первого триггера: добавляю машину и смотрю что счетчик вырос
 insert into Cars (brand, license_plate, class_id) values ('Lada Vesta', 'А512КМ159', 1);
 select * from CarClasses where class_id = 1;
 
+-- проверка второго триггера: удаляю эту машину и смотрю что счетчик уменьшился обратно
 delete from Cars where license_plate = 'А512КМ159';
 select * from CarClasses where class_id = 1;
 
+-- проверка обоих курсоров
 call primer_cur1();
 select * from Clients_copy;
-
-call primer_cur2();
 
 call primer_cur2();
 
@@ -389,6 +427,7 @@ call primer_cur2();
 
 use car_rental_db;
 
+-- создаю таблицу для загрузки сырых данных (все поля пока текстовые, чтобы загрузка не упала на пробелах и пустых ячейках)
 drop table if exists raw_rentals;
 create table raw_rentals (
     rec_id int,
@@ -398,64 +437,70 @@ create table raw_rentals (
     cost_text varchar(50)
 );
 
--- загрузка данных из csv, пустые строки превращаю в null
+-- загружаю данные из csv-файла, разделенные точкой с запятой, пропуская первую строку заголовков
 load data infile 'C:\\ProgramData\\MySQL\\MySQL Server 8.0\\Uploads\\rentals_raw.csv'
 into table raw_rentals
 fields terminated by ';'
 lines terminated by '\r\n'
 ignore 1 rows
 (rec_id, client_name, car_class, @d, @c)
+-- превращаю пустые строки из файла в полноценные пропуски null
 set
     rent_date = nullif(@d, ''),
     cost_text = nullif(@c, '');
 
+-- проверяю что файл загрузился корректно
 select * from raw_rentals;
 
--- поиск пропусков через isnull и coalesce
+-- ищу строки с пропусками: isnull вернет 1 если пусто, coalesce подставит текст вместо null
 select rec_id, client_name,
     isnull(rent_date) as propusk_daty,
     coalesce(cost_text, 'Цена не указана') as proverka_ceny
 from raw_rentals
 where rent_date is null or cost_text is null;
 
--- поиск дубликатов
+-- ищу полные дубликаты записей через группировку
 select rec_id, client_name, count(*) as povtor
 from raw_rentals
 group by rec_id, client_name
 having count(*) > 1;
 
--- удаление дублей через distinct и заполнение пустых ячеек
+-- создаю чистую таблицу без дубликатов с помощью distinct
 drop table if exists clean_rentals;
 create table clean_rentals as
 select distinct rec_id, client_name, car_class, rent_date, cost_text
 from raw_rentals;
 
+-- заполняю найденные ранее пропуски даты и цены
 update clean_rentals set rent_date = '07.11.2024' where rent_date is null;
 update clean_rentals set cost_text = '11 000 руб.' where cost_text is null;
 
--- приведение названий класса эконом к одному виду
+-- привожу разные варианты написания класса к единому стандарту
 update clean_rentals
 set car_class = 'Эконом'
 where car_class like '%эконом%' or car_class like '%Эконом%';
 
--- перевод текста в дату и число (str_to_date, replace, convert)
+-- добавляю две новые колонки для хранения чистой даты и числовой цены
 alter table clean_rentals add column clean_date date;
 alter table clean_rentals add column clean_cost decimal(10,2);
 
+-- переделываю текстовую дату в формат date, а из цены вырезаю пробелы и слово руб. и перевожу в число
 update clean_rentals
 set
     clean_date = str_to_date(rent_date, '%d.%m.%Y'),
     clean_cost = convert(replace(replace(cost_text, ' руб.', ''), ' ', ''), decimal(10,2));
 
+-- смотрю результат очистки и смены типов
 select rec_id, car_class, clean_date, clean_cost from clean_rentals;
 
--- проверка на выбросы и удаление аномальной цены
+-- нахожу аномальные выбросы, которые больше среднего плюс два стандартных отклонения
 select * from clean_rentals
 where clean_cost > (select avg(clean_cost) + 2 * stddev(clean_cost) from clean_rentals);
 
+-- удаляю найденный выброс, чтобы он не искажал статистику
 delete from clean_rentals where clean_cost > 100000;
 
--- расчет среднего, ст. отклонения, минимума и максимума
+-- считаю базовую статистику: среднее, стандартное отклонение, минимум и максимум
 select
     round(avg(clean_cost), 2) as srednee,
     round(stddev(clean_cost), 2) as st_otklonenie,
@@ -463,14 +508,14 @@ select
     max(clean_cost) as maksimum
 from clean_rentals;
 
--- поиск моды
+-- нахожу моду (самую часто встречающуюся стоимость аренды)
 select clean_cost as moda, count(*) as skolko_raz
 from clean_rentals
 group by clean_cost
 order by skolko_raz desc
 limit 1;
 
--- расчет квартилей (25%, медиана 50%, 75%)
+-- делю отсортированные цены на 4 равные части через ntile(4) и нахожу 1-й квартиль, медиану и 3-й квартиль
 select kvartil, max(clean_cost) as znachenie
 from (
     select clean_cost, ntile(4) over (order by clean_cost) as kvartil
@@ -479,26 +524,26 @@ from (
 where kvartil in (1, 2, 3)
 group by kvartil;
 
--- ранжирование заказов по убыванию цены
+-- присваиваю каждому заказу место по убыванию цены без пропуска номеров при совпадениях
 select
     rec_id, client_name, car_class, clean_cost,
     dense_rank() over (order by clean_cost desc) as rang
 from clean_rentals;
 
--- разбивка заказов на 3 ценовые группы
+-- делю все заказы на 3 равные ценовые группы
 select
     rec_id, client_name, clean_cost,
     ntile(3) over (order by clean_cost) as gruppa
 from clean_rentals;
 
--- сравнение текущей цены с предыдущей по дате через lag
+-- подтягиваю цену предыдущего по дате заказа через lag и считаю разницу с текущей ценой
 select
     clean_date, client_name, clean_cost,
     lag(clean_cost, 1, 0) over (order by clean_date) as pred_cena,
     clean_cost - lag(clean_cost, 1, 0) over (order by clean_date) as raznica
 from clean_rentals;
 
--- скользящее среднее по 3 соседним строкам (предыдущая, текущая, следующая)
+-- считаю скользящее среднее по трем соседним строкам: предыдущей, текущей и следующей
 select
     clean_date, client_name, clean_cost,
     round(avg(clean_cost) over (order by clean_date rows between 1 preceding and 1 following), 2) as skolzyashee_srednee
